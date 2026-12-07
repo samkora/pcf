@@ -1,7 +1,6 @@
 package processor
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -16,10 +15,10 @@ import (
 
 	"github.com/free5gc/openapi/models"
 	pcf_context "github.com/free5gc/pcf/internal/context"
+	"github.com/free5gc/pcf/internal/db/mongodb"
 	"github.com/free5gc/pcf/internal/util"
 	"github.com/free5gc/pcf/pkg/factory"
 	"github.com/free5gc/util/idgenerator"
-	"github.com/free5gc/util/mongoapi"
 )
 
 type influenceTestPCF struct {
@@ -53,18 +52,9 @@ func TestInfluenceNotificationAllocation(t *testing.T) {
 	} {
 		mt.Run(tc.name, func(mt *mtest.T) {
 			gin.SetMode(gin.TestMode)
-			oldClient := mongoapi.Client
-			mongoapi.Client = nil
-			if err := mongoapi.SetMongoDB("pcf_influence_test", "mongodb://127.0.0.1:1"); err != nil {
-				mt.Fatal(err)
-			}
-			if err := mongoapi.Client.Disconnect(context.Background()); err != nil {
-				mt.Fatal(err)
-			}
-			mongoapi.Client = mt.Client
 			oldConfig := factory.PcfConfig
 			factory.PcfConfig = &factory.Config{Configuration: &factory.Configuration{}}
-			mt.Cleanup(func() { mongoapi.Client = oldClient; factory.PcfConfig = oldConfig })
+			mt.Cleanup(func() { factory.PcfConfig = oldConfig })
 
 			var calls atomic.Int32
 			notifications := make(chan models.Pcf_SMPolCtrl_SmPolicyNotification, 1)
@@ -123,7 +113,7 @@ func TestInfluenceNotificationAllocation(t *testing.T) {
 			ue.RatingGroupData[policyID] = []int32{int32(holder)}
 			ctx := &pcf_context.PCFContext{RatingGroupIdGenerator: generator}
 			ctx.UePool.Store(ue.Supi, ue)
-			p := &Processor{PCF: &influenceTestPCF{ctx: ctx}}
+			p := &Processor{store: mongodb.NewStore(mt.Client.Database("pcf_influence_test")), PCF: &influenceTestPCF{ctx: ctx}}
 			snapshot := func() ([]byte, error) {
 				return json.Marshal([]interface{}{
 					policy.PolicyDecision, policy.TrafficInfluence,
@@ -164,6 +154,11 @@ func TestInfluenceNotificationAllocation(t *testing.T) {
 					seed[len(seed)-1].Value = 123
 				}
 				mt.AddMockResponses(find(seed))
+				// The holder owns rating group 1, so read i allocates group i+2;
+				// a valid template allocation looks that group up before taking it.
+				if int64(i)+2 <= tc.maxID && (tc.fault != "charging" || i != 1) {
+					mt.AddMockResponses(find())
+				}
 			}
 			if tc.success || tc.fault == "response" {
 				for i := 0; i < 2; i++ {
@@ -183,6 +178,7 @@ func TestInfluenceNotificationAllocation(t *testing.T) {
 			}
 			response := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequestWithContext(mt.Context(), http.MethodPost, "/", nil)
 			if tc.fault == "response" {
 				// A missing response writer panics at the final HTTP status, after ownership transfer.
 				defer func() {
@@ -202,7 +198,7 @@ func TestInfluenceNotificationAllocation(t *testing.T) {
 						mt.Fatal("owned rating group released after panic")
 					}
 				}()
-				p.HandleInfluenceDataUpdateNotify(&gin.Context{}, ue.Supi, "1", batch)
+				p.HandleInfluenceDataUpdateNotify(&gin.Context{Request: c.Request}, ue.Supi, "1", batch)
 				return
 			}
 			p.HandleInfluenceDataUpdateNotify(c, ue.Supi, "1", batch)
