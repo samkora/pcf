@@ -18,11 +18,17 @@ import (
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	pcf_context "github.com/free5gc/pcf/internal/context"
+	"github.com/free5gc/pcf/internal/db/mongodb"
 	"github.com/free5gc/pcf/internal/sbi/consumer"
 	"github.com/free5gc/pcf/internal/util"
 	"github.com/free5gc/pcf/pkg/factory"
 	"github.com/free5gc/util/idgenerator"
-	"github.com/free5gc/util/mongoapi"
+)
+
+const (
+	flowRuleDataColl = "policyData.ues.flowRule"
+	qosFlowDataColl  = "policyData.ues.qosFlow"
+	chargingDataColl = "policyData.ues.chargingData"
 )
 
 type allocationTestPCF struct {
@@ -36,25 +42,16 @@ func (a *allocationTestPCF) Config() *factory.Config          { return factory.P
 func (a *allocationTestPCF) CancelContext() context.Context   { return context.Background() }
 func (a *allocationTestPCF) Consumer() *consumer.Consumer     { return a.consumer }
 
-// Use the driver's mock wire protocol, exercising the real mongoapi calls
+// Use the driver's mock wire protocol, exercising the MongoDB adapter
 // without requiring a running MongoDB, NRF, UDR, SMF, or UE.
 func allocationTestProcessor(t *testing.T, mt *mtest.T, maxID int64, influences int) (
 	*Processor, *pcf_context.UeContext, models.Pcf_SMPolCtrl_SmPolicyContextData,
 ) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	oldClient := mongoapi.Client
-	mongoapi.Client = nil
-	if err := mongoapi.SetMongoDB("pcf_allocation_test", "mongodb://127.0.0.1:1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := mongoapi.Client.Disconnect(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	mongoapi.Client = mt.Client
 	oldConfig := factory.PcfConfig
 	factory.PcfConfig = &factory.Config{Configuration: &factory.Configuration{}}
-	t.Cleanup(func() { mongoapi.Client = oldClient; factory.PcfConfig = oldConfig })
+	t.Cleanup(func() { factory.PcfConfig = oldConfig })
 
 	server := newAllocationTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -122,7 +119,7 @@ func allocationTestProcessor(t *testing.T, mt *mtest.T, maxID int64, influences 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Processor{PCF: app}, ue, request
+	return &Processor{store: mongodb.NewStore(mt.Client.Database("pcf_allocation_test")), PCF: app}, ue, request
 }
 
 func mockFind(coll string, docs ...bson.D) bson.D {
@@ -139,8 +136,11 @@ func chargingSeed() bson.D {
 	}
 }
 
+// mockChargingInsert answers one rating group allocation (no charging copy owns
+// the group yet) followed by the insert of its session charging copy.
 func mockChargingInsert(mt *mtest.T) {
-	mt.AddMockResponses(mockFind(chargingDataColl), mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}))
+	mt.AddMockResponses(mockFind(chargingDataColl), mockFind(chargingDataColl),
+		mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}))
 }
 
 func assertProblem(t *testing.T, response *httptest.ResponseRecorder, status int, cause string) {
@@ -227,6 +227,7 @@ func TestCreateSmPolicyAllocationFailures(t *testing.T) {
 			}
 			response := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequestWithContext(mt.Context(), http.MethodPost, "/", nil)
 			p.HandleCreateSmPolicyRequest(c, request)
 			policyID := ue.Supi + "-2"
 			if tc.wantSuccess {
@@ -328,6 +329,7 @@ func TestFailedCreatePreservesReplacedPolicy(t *testing.T) {
 			}
 			response := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequestWithContext(mt.Context(), http.MethodPost, "/", nil)
 			p.HandleCreateSmPolicyRequest(c, request)
 			assertProblem(mt.T, response, http.StatusInternalServerError, util.INSUFFICIENT_RESOURCES)
 			if ue.SmPolicyData[policyID] != previous ||
@@ -390,6 +392,7 @@ func TestSuccessfulCreateReleasesReplacedPolicyGroups(t *testing.T) {
 
 			response := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequestWithContext(mt.Context(), http.MethodPost, "/", nil)
 			p.HandleCreateSmPolicyRequest(c, request)
 			if response.Code != http.StatusCreated || response.Header().Get("Location") == "" {
 				mt.Fatalf("replacement failed: HTTP %d %s", response.Code, response.Body.String())
@@ -522,6 +525,7 @@ func TestCreateSmPolicyFlowChargingTemplate(t *testing.T) {
 
 			response := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequestWithContext(mt.Context(), http.MethodPost, "/", nil)
 			p.HandleCreateSmPolicyRequest(c, request)
 			if response.Code != tc.wantStatus {
 				mt.Fatalf("unexpected response: HTTP %d, body %s", response.Code, response.Body.String())
@@ -629,7 +633,8 @@ func TestCreateSmPolicyChargingWriteFailureRollsBack(t *testing.T) {
 			}
 			mt.AddMockResponses(
 				mockFind(chargingDataColl, chargingSeed()),
-				mockFind(chargingDataColl),
+				mockFind(chargingDataColl), // rating group lookup
+				mockFind(chargingDataColl), // insert existence check
 				mtest.CreateWriteConcernErrorResponse(mtest.WriteConcernError{
 					Code: 64, Message: "injected write acknowledgement failure",
 				}),
@@ -642,6 +647,7 @@ func TestCreateSmPolicyChargingWriteFailureRollsBack(t *testing.T) {
 
 			response := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequestWithContext(mt.Context(), http.MethodPost, "/", nil)
 			p.HandleCreateSmPolicyRequest(c, request)
 			assertProblem(mt.T, response, http.StatusInternalServerError, "SYSTEM_FAILURE")
 			if response.Header().Get("Location") != "" ||
@@ -692,6 +698,101 @@ func TestCreateSmPolicyChargingWriteFailureRollsBack(t *testing.T) {
 			}
 			if _, err := generator.Allocate(); err == nil {
 				mt.Fatal("old or unconfirmed rating group was freed")
+			}
+		})
+	}
+}
+
+// Session charging copies outlive the PCF's in-memory rating group allocator,
+// e.g. after the core network stops without releasing its sessions. A new
+// session must not take a rating group that such a copy still owns.
+func TestCreateSmPolicySkipsRatingGroupsWithChargingData(t *testing.T) {
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+	for _, tc := range []struct {
+		name        string
+		lookups     func(supi string) []bson.D
+		wantGroup   int32
+		wantSkipped []int64
+	}{
+		{
+			name: "stale copies own groups 1 and 2",
+			lookups: func(supi string) []bson.D {
+				stale := func(group int32) bson.D {
+					return mockFind(chargingDataColl, bson.D{
+						{Key: "ueId", Value: supi},
+						{Key: "ratingGroup", Value: group},
+					})
+				}
+				return []bson.D{stale(1), stale(2), mockFind(chargingDataColl)}
+			},
+			wantGroup:   3,
+			wantSkipped: []int64{1, 2},
+		},
+		{
+			name: "failed lookup does not block allocation",
+			lookups: func(string) []bson.D {
+				return []bson.D{mtest.CreateCommandErrorResponse(mtest.CommandError{
+					Code: 2, Message: "injected find failure",
+				})}
+			},
+			wantGroup: 1,
+		},
+	} {
+		mt.Run(tc.name, func(mt *mtest.T) {
+			const maxRatingGroup = 4
+			p, ue, request := allocationTestProcessor(mt.T, mt, maxRatingGroup, 0)
+			generator := p.Context().RatingGroupIdGenerator
+			policyID := fmt.Sprintf("%s-%d", ue.Supi, request.PduSessionId)
+
+			mt.AddMockResponses(mockFind(qosFlowDataColl), mockFind(flowRuleDataColl),
+				mockFind(chargingDataColl, chargingSeed()))
+			mt.AddMockResponses(tc.lookups(ue.Supi)...)
+			mt.AddMockResponses(mockFind(chargingDataColl), mtest.CreateSuccessResponse(bson.E{Key: "n", Value: 1}))
+
+			response := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequestWithContext(mt.Context(), http.MethodPost, "/", nil)
+			p.HandleCreateSmPolicyRequest(c, request)
+			if response.Code != http.StatusCreated {
+				mt.Fatalf("create failed: HTTP %d, body %s", response.Code, response.Body.String())
+			}
+			if !reflect.DeepEqual(ue.RatingGroupData[policyID], []int32{tc.wantGroup}) {
+				mt.Fatalf("session owns rating groups %v, want [%d]", ue.RatingGroupData[policyID], tc.wantGroup)
+			}
+
+			var inserted []int32
+			for _, event := range mt.GetAllStartedEvents() {
+				if event.CommandName != "insert" {
+					continue
+				}
+				docs, err := event.Command.Lookup("documents").Array().Values()
+				if err != nil || len(docs) != 1 {
+					mt.Fatalf("unexpected insert: %v", event.Command)
+				}
+				doc := docs[0].Document()
+				if doc.Lookup("ueId").StringValue() != ue.Supi {
+					mt.Fatalf("charging copy inserted for another UE: %v", doc)
+				}
+				inserted = append(inserted, doc.Lookup("ratingGroup").Int32())
+			}
+			if !reflect.DeepEqual(inserted, []int32{tc.wantGroup}) {
+				mt.Fatalf("inserted charging copies for rating groups %v, want [%d]", inserted, tc.wantGroup)
+			}
+
+			// Skipped groups stay reserved: only the never-used groups remain.
+			taken := map[int64]bool{int64(tc.wantGroup): true}
+			for _, id := range tc.wantSkipped {
+				taken[id] = true
+			}
+			for range maxRatingGroup - len(taken) {
+				id, err := generator.Allocate()
+				if err != nil || taken[id] {
+					mt.Fatalf("unexpected available rating group %d: %v", id, err)
+				}
+				taken[id] = true
+			}
+			if _, err := generator.Allocate(); err == nil {
+				mt.Fatal("a skipped or owned rating group was freed")
 			}
 		})
 	}
