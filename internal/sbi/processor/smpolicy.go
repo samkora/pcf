@@ -2,36 +2,30 @@ package processor
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
-	"go.mongodb.org/mongo-driver/bson"
 
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/pcf/SMPolCtrl"
 	"github.com/free5gc/openapi/udr/DR"
 	pcf_context "github.com/free5gc/pcf/internal/context"
+	"github.com/free5gc/pcf/internal/db"
 	"github.com/free5gc/pcf/internal/logger"
 	"github.com/free5gc/pcf/internal/util"
 	"github.com/free5gc/util/flowdesc"
 	"github.com/free5gc/util/metrics/sbi"
-	"github.com/free5gc/util/mongoapi"
 )
 
-const (
-	flowRuleDataColl = "policyData.ues.flowRule"
-	qosFlowDataColl  = "policyData.ues.qosFlow"
-	chargingDataColl = "policyData.ues.chargingData"
-)
-
-func loadChargingTemplate(filter bson.M, strength int) (map[string]interface{}, bool, error) {
-	filter["ratingGroup"] = nil
-	data, err := mongoapi.RestfulAPIGetOne(chargingDataColl, filter, strength)
+func (p *Processor) loadChargingTemplate(ctx context.Context, filter db.ChargingDataKey) (db.Document, bool, error) {
+	data, err := p.lookupChargingData(ctx, filter)
 	if err != nil || data == nil {
 		return nil, false, err
 	}
@@ -46,27 +40,24 @@ func loadChargingTemplate(filter bson.M, strength int) (map[string]interface{}, 
 	}
 }
 
-func loadFlowChargingTemplate(
-	filter bson.M, flowRule map[string]interface{}, strength int,
+func (p *Processor) loadFlowChargingTemplate(
+	ctx context.Context, filter db.ChargingDataKey, flowRule map[string]interface{},
 ) (map[string]interface{}, bool, error) {
 	requirement := flowRule["chargingRequired"]
 	if requirement == nil {
-		return loadChargingTemplate(filter, strength)
+		return p.loadChargingTemplate(ctx, filter)
 	}
 	required, ok := requirement.(bool)
 	if !ok {
-		return nil, false, fmt.Errorf("invalid chargingRequired for flow %q: expected a boolean", filter["filter"])
+		return nil, false, fmt.Errorf("invalid chargingRequired for flow %q: expected a boolean", filter.Filter)
 	}
 	if !required {
 		return nil, false, nil
 	}
 
 	qosRef, _ := flowRule["qosRef"].(float64)
-	filter["qosRef"] = qosRef
-	if qosRef == 0 {
-		filter["qosRef"] = bson.M{"$in": bson.A{nil, 0}}
-	}
-	data, online, err := loadChargingTemplate(filter, strength)
+	filter.QosRef = &qosRef
+	data, online, err := p.loadChargingTemplate(ctx, filter)
 	if err == nil && data == nil {
 		return nil, false, fmt.Errorf("required charging configuration missing for flow %v", filter)
 	}
@@ -92,7 +83,6 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	logger.SmPolicyLog.Infof("Handle CreateSmPolicy")
 
 	var err error
-	queryStrength := 2 // 2: case-insensitive, 3: case-sensitive
 	logger.SmPolicyLog.Tracef("Handle Create SM Policy Request")
 
 	if request.Supi == "" || request.SliceInfo == nil {
@@ -170,7 +160,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 		ue.Pei = request.Pei
 	}
 	ue.AMPolicyMu.Unlock()
-	creation := newSmPolicyCreation(ue, smPolicyID, pcfSelf.RatingGroupIdGenerator)
+	creation := newSmPolicyCreation(p.store, ue, smPolicyID, pcfSelf.RatingGroupIdGenerator)
 	defer creation.rollback()
 	smPolicyData = ue.NewUeSmPolicyData(smPolicyID, request, &smData)
 	// Policy Decision
@@ -232,8 +222,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 		decision.Offline = request.Offline
 	}
 
-	filter := bson.M{"ueId": ue.Supi, "snssai": util.SnssaiModelsToHex(*request.SliceInfo), "dnn": request.Dnn}
-	qosFlowInterface, err := mongoapi.RestfulAPIGetMany(qosFlowDataColl, filter, queryStrength)
+	qosFlowInterface, err := p.store.ListQosFlows(c.Request.Context(), ue.Supi, *request.SliceInfo, request.Dnn)
 	if err != nil {
 		logger.SmPolicyLog.Errorf("createSMPolicyProcedure error: %+v", err)
 	}
@@ -248,7 +237,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	}
 
 	// get flow rules from databases
-	flowRulesInterface, err := mongoapi.RestfulAPIGetMany(flowRuleDataColl, filter, queryStrength)
+	flowRulesInterface, err := p.store.ListFlowRules(c.Request.Context(), ue.Supi, *request.SliceInfo, request.Dnn)
 	if err != nil {
 		logger.SmPolicyLog.Errorf("createSMPolicyProcedure error: %+v", err)
 	}
@@ -256,20 +245,15 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	pcc := util.CreateDefaultPccRules(smPolicyData.PccRuleIdGenerator)
 	smPolicyData.PccRuleIdGenerator++
 
-	filterCharging := bson.M{
-		"ueId":   ue.Supi,
-		"snssai": util.SnssaiModelsToHex(*request.SliceInfo),
-		"dnn":    "",
-		"filter": "",
-	}
+	filterCharging := db.ChargingDataKey{UeID: ue.Supi, Snssai: *request.SliceInfo, Dnn: "", Filter: ""}
 
-	chargingInterface, online, err := loadChargingTemplate(filterCharging, queryStrength)
+	chargingInterface, online, err := p.loadChargingTemplate(c.Request.Context(), filterCharging)
 	if err != nil {
 		sendChargingDataError(c, err)
 		return
 	}
 	if chargingInterface != nil {
-		rg, err1 := creation.allocateRatingGroup()
+		rg, err1 := creation.allocateRatingGroup(c.Request.Context())
 		if err1 != nil {
 			logger.SmPolicyLog.Error("rating group allocate error")
 			problemDetails := util.GetProblemDetail("rating group allocate error", util.INSUFFICIENT_RESOURCES)
@@ -286,7 +270,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 			Offline:        !online,
 		}
 		logger.SmPolicyLog.Tracef("put ratingGroup[%+v] for [%+v] to MongoDB", chgData.RatingGroup, ue.Supi)
-		if err = creation.putChargingData(chargingInterface, chgData.RatingGroup, queryStrength); err != nil {
+		if err = creation.putChargingData(chargingInterface, chgData.RatingGroup); err != nil {
 			sendChargingDataError(c, err)
 			return
 		}
@@ -301,6 +285,14 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 
 	logger.SmPolicyLog.Traceln("FlowRules for ueId:", ue.Supi, "snssai:", util.SnssaiModelsToHex(*request.SliceInfo))
 	for i, flowRule := range flowRulesInterface {
+		direction, directionErr := util.ConfiguredFlowDirection(flowRule["flowDirection"])
+		if directionErr != nil {
+			detail := fmt.Sprintf("flow rule %d: %v", i, directionErr)
+			problemDetail := util.GetProblemDetail(detail, util.ERROR_INITIAL_PARAMETERS)
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+			c.JSON(int(problemDetail.Status), problemDetail)
+			return
+		}
 		logger.SmPolicyLog.Tracef("flowRule %d: %s\n", i, util.MarshToJsonString(flowRule))
 		precedence := int32(flowRule["precedence"].(float64))
 		if val, ok := flowRule["filter"].(string); ok {
@@ -342,17 +334,12 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 			pccRule := util.CreatePccRule(smPolicyData.PccRuleIdGenerator, precedence, []models.Pcf_SMPolCtrl_FlowInformation{
 				{
 					FlowDescription: FlowDescriptionStr,
-					FlowDirection:   models.Pcf_SMPolCtrl_FlowDirectionRm_BIDIRECTIONAL,
+					FlowDirection:   direction,
 				},
 			}, "")
 
-			filterCharging := bson.M{
-				"ueId":   ue.Supi,
-				"snssai": util.SnssaiModelsToHex(*request.SliceInfo),
-				"dnn":    request.Dnn,
-				"filter": val,
-			}
-			chargingInterface, online, err := loadFlowChargingTemplate(filterCharging, flowRule, queryStrength)
+			filterCharging := db.ChargingDataKey{UeID: ue.Supi, Snssai: *request.SliceInfo, Dnn: request.Dnn, Filter: val}
+			chargingInterface, online, err := p.loadFlowChargingTemplate(c.Request.Context(), filterCharging, flowRule)
 			if err != nil {
 				sendChargingDataError(c, err)
 				return
@@ -360,7 +347,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 			if chargingInterface == nil {
 				util.SetPccRuleRelatedData(&decision, pccRule, nil, nil, nil, nil)
 			} else {
-				rg, err1 := creation.allocateRatingGroup()
+				rg, err1 := creation.allocateRatingGroup(c.Request.Context())
 				if err1 != nil {
 					logger.SmPolicyLog.Error("rating group allocate error")
 					problemDetails := util.GetProblemDetail("rating group allocate error", util.INSUFFICIENT_RESOURCES)
@@ -378,7 +365,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 				}
 
 				logger.SmPolicyLog.Tracef("put ratingGroup[%+v] for [%+v] to MongoDB", chgData.RatingGroup, ue.Supi)
-				if err = creation.putChargingData(chargingInterface, chgData.RatingGroup, queryStrength); err != nil {
+				if err = creation.putChargingData(chargingInterface, chgData.RatingGroup); err != nil {
 					sendChargingDataError(c, err)
 					return
 				}
@@ -444,19 +431,14 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 				continue
 			}
 			if needsDefault {
-				filterCharging := bson.M{
-					"ueId":   ue.Supi,
-					"snssai": util.SnssaiModelsToHex(*request.SliceInfo),
-					"dnn":    "",
-					"filter": "",
-				}
-				chargingInterface, online, err := loadChargingTemplate(filterCharging, queryStrength)
+				filterCharging := db.ChargingDataKey{UeID: ue.Supi, Snssai: *request.SliceInfo, Dnn: "", Filter: ""}
+				chargingInterface, online, err := p.loadChargingTemplate(c.Request.Context(), filterCharging)
 				if err != nil {
 					sendChargingDataError(c, err)
 					return
 				}
 				if chargingInterface != nil {
-					rg, err1 := creation.allocateRatingGroup()
+					rg, err1 := creation.allocateRatingGroup(c.Request.Context())
 					if err1 != nil {
 						logger.SmPolicyLog.Error("rating group allocate error")
 						problemDetails := util.GetProblemDetail("rating group allocate error", util.INSUFFICIENT_RESOURCES)
@@ -478,7 +460,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 					}
 
 					logger.SmPolicyLog.Tracef("put ratingGroup[%+v] for [%+v] to MongoDB", chgData.RatingGroup, ue.Supi)
-					if err = creation.putChargingData(chargingInterface, chgData.RatingGroup, queryStrength); err != nil {
+					if err = creation.putChargingData(chargingInterface, chgData.RatingGroup); err != nil {
 						sendChargingDataError(c, err)
 						return
 					}
@@ -595,11 +577,7 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
 	p.terminateAppSessions(smPolicy, deleteData)
 
 	for _, ratingGroup := range ue.RatingGroupData[smPolicyId] {
-		filterCharging := bson.M{
-			"ueId":        ue.Supi,
-			"ratingGroup": ratingGroup,
-		}
-		if err := mongoapi.RestfulAPIDeleteMany(chargingDataColl, filterCharging); err != nil {
+		if err := p.store.DeleteChargingDataByRatingGroup(c.Request.Context(), ue.Supi, ratingGroup); err != nil {
 			logger.SmPolicyLog.Errorf("Fail to delete charging data, ratingGroup: %+v, err: %+v", ratingGroup, err)
 			continue
 		}
@@ -652,9 +630,36 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		c.JSON(int(problemDetail.Status), problemDetail)
 		return
 	}
-	smPolicyDecision := smPolicy.PolicyDecision
-	smPolicyContext := smPolicy.PolicyContext
+	// The policy control request triggers are handled on a copy of the SM policy, applied only once
+	// the whole request is accepted: a rejected request leaves the SM policy unchanged and notifies
+	// no AF of its triggers (subclause 4.2.4.2 in TS29512). ReportsMu keeps the N5 media updates, the
+	// influence data notifications and the reports of the SMF from changing the SM policy in the
+	// meantime.
+	smPolicy.ReportsMu.Lock()
+	unlock := sync.OnceFunc(smPolicy.ReportsMu.Unlock)
+	defer unlock()
+	staged := smPolicy.StageUpdate()
+	// reject answers the request with problemDetail, the SM policy unchanged. The PCC rule reports
+	// are handled all the same: they report what the SMF enforces, which the rejection does not
+	// change (subclause 4.2.4.15 in TS29512).
+	reject := func(problemDetail models.ProblemDetails) {
+		logger.SmPolicyLog.Warn(problemDetail.Detail)
+		// handleRuleReports acquires ReportsMu itself and can notify AFs.
+		unlock()
+		if len(request.RuleReports) != 0 {
+			p.handleRuleReports(smPolicy, models.Pcf_PolAuth_EventsNotification{}, nil, request.RuleReports, false)()
+		}
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+		c.JSON(int(problemDetail.Status), problemDetail)
+	}
+	smPolicyDecision := staged.PolicyDecision
+	smPolicyContext := staged.PolicyContext
 	errCause := ""
+	// The response carries only the policies updated by this request (subclause 4.2.4.2 in TS29512)
+	decisionBefore, snapshotErr := snapshotSmPolicyDecision(smPolicy.PolicyDecision)
+	if snapshotErr != nil {
+		logger.SmPolicyLog.Warnf("SM policy decision snapshot failed, the whole decision is returned: %v", snapshotErr)
+	}
 
 	// For App Session Notification
 	afEventsNotification := models.Pcf_PolAuth_EventsNotification{}
@@ -690,12 +695,12 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 					break
 				}
 				// TODO: Packet Filters are covered by outstanding pcc rule
-				id := smPolicy.PccRuleIdGenerator
+				id := staged.PccRuleIdGenerator
 				infos := util.ConvertPacketInfoToFlowInformation(req.PackFiltInfo)
 				// Set PackFiltId
 				for i := range infos {
-					infos[i].PackFiltId = util.GetPackFiltId(smPolicy.PackFiltIdGenerator)
-					smPolicy.PackFiltIdGenerator++
+					infos[i].PackFiltId = util.GetPackFiltId(staged.PackFiltIdGenerator)
+					staged.PackFiltIdGenerator++
 				}
 				pccRule := util.CreatePccRule(id, req.Precedence, infos, "")
 				// Add Traffic control Data
@@ -705,34 +710,31 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 				// TODO: Set MBR
 				var err error
 				// Set GBR
-				qosData.GbrDl, qosData.GbrUl, err = smPolicy.DecreaseRemainGBR(req.ReqQos)
+				qosData.GbrDl, qosData.GbrUl, err = staged.DecreaseRemainGBR(req.ReqQos)
 				if err != nil {
-					problemDetail := util.GetProblemDetail(err.Error(), util.ERROR_TRAFFIC_MAPPING_INFO_REJECTED)
-					logger.SmPolicyLog.Warn(problemDetail.Detail)
-					c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
-					c.JSON(int(problemDetail.Status), problemDetail)
+					reject(util.GetProblemDetail(err.Error(), util.ERROR_TRAFFIC_MAPPING_INFO_REJECTED))
 					return
 				}
-				if qosData.GbrDl != "" && smPolicy.RemainGbrDL != nil {
+				if qosData.GbrDl != "" && staged.RemainGbrDL != nil {
 					logger.SmPolicyLog.Tracef("SM Policy Dnn[%s] Data Aggregate decrease %s and then DL GBR remain[%.2f Kbps]",
-						smPolicyContext.Dnn, qosData.GbrDl, *smPolicy.RemainGbrDL)
+						smPolicyContext.Dnn, qosData.GbrDl, *staged.RemainGbrDL)
 				}
-				if qosData.GbrUl != "" && smPolicy.RemainGbrUL != nil {
+				if qosData.GbrUl != "" && staged.RemainGbrUL != nil {
 					logger.SmPolicyLog.Tracef("SM Policy Dnn[%s] Data Aggregate decrease %s and then UL GBR remain[%.2f Kbps]",
-						smPolicyContext.Dnn, qosData.GbrUl, *smPolicy.RemainGbrUL)
+						smPolicyContext.Dnn, qosData.GbrUl, *staged.RemainGbrUL)
 				}
 				util.SetPccRuleRelatedData(smPolicyDecision, pccRule, tcData, &qosData, nil, nil)
 				// link Packet filters to PccRule
 				for _, info := range infos {
-					smPolicy.PackFiltMapToPccRuleId[info.PackFiltId] = pccRule.PccRuleId
+					staged.PackFiltMapToPccRuleId[info.PackFiltId] = pccRule.PccRuleId
 				}
-				smPolicy.PccRuleIdGenerator++
+				staged.PccRuleIdGenerator++
 			case models.Pcf_SMPolCtrl_RuleOperation_DELETE_PCC_RULE:
 				if req.PccRuleId == "" {
 					errCause = "Parameter Erroneous/Missing in Create Pcc Rule"
 					break
 				}
-				err := smPolicy.RemovePccRule(req.PccRuleId, nil)
+				err := staged.RemovePccRule(req.PccRuleId, nil)
 				if err != nil {
 					errCause = err.Error()
 				}
@@ -752,27 +754,23 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 					if req.ReqQos != nil && len(rule.RefQosData) != 0 {
 						qosId := rule.RefQosData[0]
 						if qosData, exist := smPolicyDecision.QosDecs[qosId]; exist {
-							origUl, origDl := smPolicy.IncreaseRemainGBR(qosId)
-							gbrDl, gbrUl, err := smPolicy.DecreaseRemainGBR(req.ReqQos)
+							staged.IncreaseRemainGBR(qosId)
+							gbrDl, gbrUl, err := staged.DecreaseRemainGBR(req.ReqQos)
 							if err != nil {
-								smPolicy.RemainGbrDL = origDl
-								smPolicy.RemainGbrUL = origUl
-								problemDetail := util.GetProblemDetail(err.Error(), util.ERROR_TRAFFIC_MAPPING_INFO_REJECTED)
-								logger.SmPolicyLog.Warn(problemDetail.Detail)
-								c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
-								c.JSON(int(problemDetail.Status), problemDetail)
+								// The staged SM policy is discarded, the remaining GBR included
+								reject(util.GetProblemDetail(err.Error(), util.ERROR_TRAFFIC_MAPPING_INFO_REJECTED))
 								return
 							}
 							qosData.Var5qi = req.ReqQos.Var5qi
 							qosData.GbrDl = gbrDl
 							qosData.GbrUl = gbrUl
-							if qosData.GbrDl != "" && smPolicy.RemainGbrDL != nil {
+							if qosData.GbrDl != "" && staged.RemainGbrDL != nil {
 								logger.SmPolicyLog.Tracef("SM Policy Dnn[%s] Data Aggregate decrease %s and then DL GBR remain[%.2f Kbps]",
-									smPolicyContext.Dnn, qosData.GbrDl, *smPolicy.RemainGbrDL)
+									smPolicyContext.Dnn, qosData.GbrDl, *staged.RemainGbrDL)
 							}
-							if qosData.GbrUl != "" && smPolicy.RemainGbrUL != nil {
+							if qosData.GbrUl != "" && staged.RemainGbrUL != nil {
 								logger.SmPolicyLog.Tracef("SM Policy Dnn[%s] Data Aggregate decrease %s and then UL GBR remain[%.2f Kbps]",
-									smPolicyContext.Dnn, qosData.GbrUl, *smPolicy.RemainGbrUL)
+									smPolicyContext.Dnn, qosData.GbrUl, *staged.RemainGbrUL)
 							}
 							smPolicyDecision.QosDecs[qosId] = qosData
 						} else {
@@ -785,27 +783,27 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 					case models.Pcf_SMPolCtrl_RuleOperation_MODIFY_PCC_RULE_AND_ADD_PACKET_FILTERS:
 						// Set PackFiltId
 						for i := range infos {
-							infos[i].PackFiltId = util.GetPackFiltId(smPolicy.PackFiltIdGenerator)
-							smPolicy.PackFiltMapToPccRuleId[infos[i].PackFiltId] = req.PccRuleId
-							smPolicy.PackFiltIdGenerator++
+							infos[i].PackFiltId = util.GetPackFiltId(staged.PackFiltIdGenerator)
+							staged.PackFiltMapToPccRuleId[infos[i].PackFiltId] = req.PccRuleId
+							staged.PackFiltIdGenerator++
 						}
 						rule.FlowInfos = append(rule.FlowInfos, infos...)
 					case models.Pcf_SMPolCtrl_RuleOperation_MODIFY_PCC_RULE_AND_REPLACE_PACKET_FILTERS:
 						// Replace all Packet Filters
 						for _, info := range rule.FlowInfos {
-							delete(smPolicy.PackFiltMapToPccRuleId, info.PackFiltId)
+							delete(staged.PackFiltMapToPccRuleId, info.PackFiltId)
 						}
 						// Set PackFiltId
 						for i := range infos {
-							infos[i].PackFiltId = util.GetPackFiltId(smPolicy.PackFiltIdGenerator)
-							smPolicy.PackFiltMapToPccRuleId[infos[i].PackFiltId] = req.PccRuleId
-							smPolicy.PackFiltIdGenerator++
+							infos[i].PackFiltId = util.GetPackFiltId(staged.PackFiltIdGenerator)
+							staged.PackFiltMapToPccRuleId[infos[i].PackFiltId] = req.PccRuleId
+							staged.PackFiltIdGenerator++
 						}
 						rule.FlowInfos = infos
 					case models.Pcf_SMPolCtrl_RuleOperation_MODIFY_PCC_RULE_AND_DELETE_PACKET_FILTERS:
 						removeId := make(map[string]bool)
 						for _, info := range infos {
-							delete(smPolicy.PackFiltMapToPccRuleId, info.PackFiltId)
+							delete(staged.PackFiltMapToPccRuleId, info.PackFiltId)
 							removeId[info.PackFiltId] = true
 						}
 						result := []models.Pcf_SMPolCtrl_FlowInformation{}
@@ -1010,6 +1008,22 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		}
 	}
 
+	// Rejected before any trigger is applied or notified to the AFs
+	if errCause != "" {
+		reject(util.GetProblemDetail(errCause, util.ERROR_TRIGGER_EVENT))
+		return
+	}
+	// Unless the triggers changed the policy decision, it is left as it is now
+	decisionChanged := true
+	if snapshotErr == nil {
+		if after, err := snapshotSmPolicyDecision(staged.PolicyDecision); err == nil {
+			decisionChanged = !decisionBefore.equal(after)
+		}
+	}
+	smPolicy.CommitUpdate(staged, decisionChanged)
+	// handleRuleReports acquires ReportsMu itself and can notify AFs.
+	unlock()
+
 	// PCC Rule Error Report (subclause 4.2.4.15 in TS29512), notified with the other AF events; an
 	// access network information report answers its request (subclause 4.2.4.9 in TS29512).
 	resumeDeletions := p.handleRuleReports(smPolicy, afEventsNotification, request.AccuUsageReports,
@@ -1018,14 +1032,6 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	// Resume deletions waiting for access network information once this request is answered,
 	// as they go on modifying the SM policy.
 	defer resumeDeletions()
-
-	if errCause != "" {
-		problemDetail := util.GetProblemDetail(errCause, util.ERROR_TRIGGER_EVENT)
-		logger.SmPolicyLog.Warn(errCause)
-		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
-		c.JSON(int(problemDetail.Status), problemDetail)
-		return
-	}
 
 	// Update PCF binding in BSF if binding ID exists and context has relevant changes
 	if smPolicy.BsfBindingId != "" {
@@ -1038,7 +1044,36 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	}
 
 	logger.SmPolicyLog.Tracef("SMPolicy smPolicyID[%s] Update", smPolicyId)
-	c.JSON(http.StatusOK, smPolicyDecision)
+	// Encoded under ReportsMu, as N5 or influence data notifications may be changing the policy
+	smPolicy.ReportsMu.Lock()
+	body, err := encodeUpdatedSmPolicyDecision(decisionBefore, snapshotErr, smPolicy.PolicyDecision)
+	smPolicy.ReportsMu.Unlock()
+	if err != nil {
+		logger.SmPolicyLog.Errorf("SM policy decision encoding failed: %v", err)
+		problemDetail := models.ProblemDetails{
+			Status: http.StatusInternalServerError, Cause: "SYSTEM_FAILURE", Detail: err.Error(),
+		}
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+		c.JSON(http.StatusInternalServerError, problemDetail)
+		return
+	}
+	c.Data(http.StatusOK, "application/json", body)
+}
+
+// encodeUpdatedSmPolicyDecision returns the policies of decision updated since before was taken
+// (subclause 4.2.4.2 in TS29512), or the whole decision if before could not be taken (snapshotErr)
+// or compared.
+func encodeUpdatedSmPolicyDecision(before smPolicyDecisionSnapshot, snapshotErr error,
+	decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
+) ([]byte, error) {
+	if snapshotErr == nil {
+		updated, err := updatedSmPolicyDecision(before, decision)
+		if err == nil {
+			return updated, nil
+		}
+		logger.SmPolicyLog.Warnf("SM policy decision update failed, the whole decision is returned: %v", err)
+	}
+	return json.Marshal(decision)
 }
 
 // appSessionNotification is an event notification to send to the AF of an AF session.
